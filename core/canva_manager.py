@@ -45,6 +45,22 @@ class Canvas:
         self.matriz_lienzo = np.zeros((self.height, self.width, 3), dtype=np.uint8)
         self.reset_posicion()
 
+    def seleccionar_area(self, p1: tuple, p2: tuple):
+        """Selecciona el area contenida por el paralelogramo definido por dos puntos"""
+        x1 = max(0, min(p1[0], p2[0]))
+        y1 = max(0, min(p1[1], p2[1]))
+        x2 = min(self.width, max(p1[0], p2[0]))
+        y2 = min(self.height, max(p1[1], p2[1]))
+
+        # Evitar selecciones de 0 píxeles si el usuario solo hace un toque rápido
+        if x2 - x1 < 5 or y2 - y1 < 5:
+            self.deseleccionar()
+            return None
+
+        self.area_coords = (x1, y1, x2, y2)
+        self.recorte_seleccion = self.matriz_lienzo[y1:y2, x1:x2].copy()
+        return self.area_coords
+    
     def fusionar(self, frame):
         """
         Superpone los trazos sobre el video de la cámara usando máscaras de OpenCV.

@@ -20,12 +20,13 @@ class AppState:
             "VERDE": (0, 255, 0),
             "ROJO": (0, 0, 255),
             "AMARILLO": (0, 255, 255),
+            "MORADO": (255, 0, 255),
+            "CIAN": (255, 255, 0),
             "BLANCO": (255, 255, 255),
-            "NEGRO": (0, 0, 0),
-            "MORADO": (0, 0, 0)
+            "NEGRO": (1, 1, 1),
         }
 
-        self.color_actual = self.COLORES["AZUL"]
+        self.color_actual = self.COLORES["NEGRO"]
 
         # Control de grosores
         self.grosor_pincel = 10
