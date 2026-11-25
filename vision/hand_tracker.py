@@ -197,7 +197,7 @@ class HandTracker:
         x4, y4 = self.obtener_coordenadas_punto(frame, hand_landmarks, 4)    # Punta pulgar
         _, y17 = self.obtener_coordenadas_punto(frame, hand_landmarks, 17)   # Nudillo meñique
 
-        # 1. El vector del pulgar (base -> punta) debe apuntar claramente hacia abajo
+        # El vector del pulgar (base -> punta) debe apuntar claramente hacia abajo
         dx_pulgar = x4 - x2
         dy_pulgar = y4 - y2
         pulgar_abajo = (
@@ -209,7 +209,7 @@ class HandTracker:
         if not pulgar_abajo:
             return False
 
-        # 2. Al menos 3 de los 4 dedos principales deben estar plegados hacia la muñeca
+        # Al menos 3 de los 4 dedos principales deben estar plegados hacia la muñeca
         pares_dedos = [(8, 6), (12, 10), (16, 14), (20, 18)]
         dedos_recogidos = 0
         for tip_id, pip_id in pares_dedos:
