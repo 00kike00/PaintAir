@@ -1,20 +1,83 @@
+import time
+import math
 import cv2
 import mediapipe as mp
-import math
 import numpy as np
 
 
+class OneEuroFilter:
+    """Filtro adaptativo: elimina vibración en movimientos lentos sin añadir lag en trazos rápidos."""
+    def __init__(self, min_cutoff=1.2, beta=0.04, d_cutoff=1.0):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.x_prev = None
+        self.dx_prev = 0.0
+        self.t_prev = None
+
+    def reset(self):
+        self.x_prev = None
+        self.dx_prev = 0.0
+        self.t_prev = None
+
+    def _alpha(self, cutoff, dt):
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def __call__(self, x, t=None):
+        if t is None:
+            t = time.time()
+        if self.t_prev is None or self.x_prev is None:
+            self.x_prev = x
+            self.t_prev = t
+            return x
+
+        dt = max(t - self.t_prev, 1e-5)
+        dx = (x - self.x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev
+
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(cutoff, dt)
+        x_hat = a * x + (1.0 - a) * self.x_prev
+
+        self.x_prev = x_hat
+        self.dx_prev = dx_hat
+        self.t_prev = t
+        return x_hat
+
+
 class HandTracker:
-    def __init__(self, max_hands=2, detection_con=0.8, track_con=0.5):
+    def __init__(self, max_hands=2, detection_con=0.6, track_con=0.4):
         self.mp_hands = mp.solutions.hands
         self.hands = self.mp_hands.Hands(
             static_image_mode=False,
             max_num_hands=max_hands,
+            model_complexity=1,
             min_detection_confidence=detection_con,
             min_tracking_confidence=track_con
         )
         self.mp_draw = mp.solutions.drawing_utils
         self.results = None
+
+        # Filtros independientes por mano ('Left' / 'Right') para estabilizar el cursor
+        self.filtros_cursor = {
+            "Left": (OneEuroFilter(min_cutoff=1.2, beta=0.04), OneEuroFilter(min_cutoff=1.2, beta=0.04)),
+            "Right": (OneEuroFilter(min_cutoff=1.2, beta=0.04), OneEuroFilter(min_cutoff=1.2, beta=0.04)),
+        }
+        # Estado previo de pellizco por mano para aplicar histéresis
+        self.estado_pellizco = {"Left": False, "Right": False}
+
+    def resetear_filtros(self, etiqueta_mano=None):
+        if etiqueta_mano in self.filtros_cursor:
+            self.filtros_cursor[etiqueta_mano][0].reset()
+            self.filtros_cursor[etiqueta_mano][1].reset()
+            self.estado_pellizco[etiqueta_mano] = False
+        else:
+            for k in self.filtros_cursor:
+                self.filtros_cursor[k][0].reset()
+                self.filtros_cursor[k][1].reset()
+                self.estado_pellizco[k] = False
 
     def procesar_frame(self, frame):
         """Convierte la imagen a RGB y procesa la detección de manos."""
@@ -44,24 +107,43 @@ class HandTracker:
                 return self.results.multi_handedness[index].classification[0].label
         return None
 
-    def detectar_pellizco(self, frame, hand_landmarks, umbral_pixeles=30):
-        """Calcula la distancia entre el pulgar (4) y el índice (8)."""
-        x1, y1 = self.obtener_coordenadas_punto(frame, hand_landmarks, 4)
-        x2, y2 = self.obtener_coordenadas_punto(frame, hand_landmarks, 8)
+    def detectar_pellizco(self, frame, hand_landmarks, etiqueta_mano="Right", umbral_activar=0.25, umbral_soltar=0.34):
+        """
+        Detecta pellizco de forma INDEPENDIENTE A LA DISTANCIA normalizando la separación
+        pulgar-índice (4-8) respecto al tamaño de la palma (muñeca 0 a nudillo medio 9).
+        Aplica histéresis y suavizado One-Euro al punto resultante.
+        """
+        x4, y4 = self.obtener_coordenadas_punto(frame, hand_landmarks, 4)
+        x8, y8 = self.obtener_coordenadas_punto(frame, hand_landmarks, 8)
+        x0, y0 = self.obtener_coordenadas_punto(frame, hand_landmarks, 0)
+        x9, y9 = self.obtener_coordenadas_punto(frame, hand_landmarks, 9)
 
-        distancia = math.hypot(x2 - x1, y2 - y1)
-        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        distancia_dedos = math.hypot(x8 - x4, y8 - y4)
+        escala_palma = max(math.hypot(x9 - x0, y9 - y0), 1.0)
+        ratio = distancia_dedos / escala_palma
 
-        es_pellizco = distancia < umbral_pixeles
+        # Histéresis: umbral más estricto para iniciar que para mantener
+        estaba_activo = self.estado_pellizco.get(etiqueta_mano, False)
+        umbral_actual = umbral_soltar if estaba_activo else umbral_activar
+        es_pellizco = ratio < umbral_actual
+        self.estado_pellizco[etiqueta_mano] = es_pellizco
+
+        cx_raw = (x4 + x8) / 2.0
+        cy_raw = (y4 + y8) / 2.0
+
+        # Aplicar filtro One-Euro para eliminar temblor a larga distancia
+        if etiqueta_mano in self.filtros_cursor:
+            fx, fy = self.filtros_cursor[etiqueta_mano]
+            t_ahora = time.time()
+            cx = int(fx(cx_raw, t_ahora))
+            cy = int(fy(cy_raw, t_ahora))
+        else:
+            cx, cy = int(cx_raw), int(cy_raw)
+
         return es_pellizco, (cx, cy)
 
     def calcular_normal_palma(self, hand_landmarks):
-        """
-        Calcula el vector normal unitario de la palma mediante el producto vectorial:
-        v1 = base_indice (5) - muneca (0)
-        v2 = base_menique (17) - muneca (0)
-        normal = v1 x v2
-        """
+        """Calcula el vector normal unitario de la palma mediante producto vectorial."""
         p0 = hand_landmarks.landmark[0]
         p5 = hand_landmarks.landmark[5]
         p17 = hand_landmarks.landmark[17]
@@ -76,13 +158,8 @@ class HandTracker:
 
         return normal / norma
 
-    def es_palma_abierta(self, hand_landmarks, etiqueta_mano, umbral_normal=0.90):
-        """
-        Verifica que:
-        1. Los 4 dedos principales estén extendidos.
-        2. La normal de la palma (producto vectorial) apunte hacia la cámara
-           superando `umbral_normal` (evita aperturas accidentales de lado o de dorso).
-        """
+    def es_palma_abierta(self, hand_landmarks, etiqueta_mano, umbral_normal=0.60):
+        """Verifica dedos extendidos y normal de palma apuntando hacia la cámara."""
         puntas = [8, 12, 16, 20]
         articulaciones = [6, 10, 14, 18]
 
@@ -97,12 +174,51 @@ class HandTracker:
         normal = self.calcular_normal_palma(hand_landmarks)
         nz = float(normal[2])
 
-        # En imagen espejada:
-        # - Palma derecha mirando a cámara => nz > +umbral_normal
-        # - Palma izquierda mirando a cámara => nz < -umbral_normal
         if etiqueta_mano == "Right":
             return nz > umbral_normal
         elif etiqueta_mano == "Left":
             return nz < -umbral_normal
 
         return abs(nz) > umbral_normal
+
+    def detectar_pulgar_abajo_derecha(self, frame, hand_landmarks, etiqueta_mano):
+        """
+        Detecta pulgar abajo exclusivamente con la mano derecha
+        """
+        if etiqueta_mano != "Right":
+            return False
+
+        x0, y0 = self.obtener_coordenadas_punto(frame, hand_landmarks, 0)    # Muñeca
+        x9, y9 = self.obtener_coordenadas_punto(frame, hand_landmarks, 9)    # Nudillo medio
+        escala = max(math.hypot(x9 - x0, y9 - y0), 1.0)
+
+        x2, y2 = self.obtener_coordenadas_punto(frame, hand_landmarks, 2)    # Base pulgar
+        x3, y3 = self.obtener_coordenadas_punto(frame, hand_landmarks, 3)    # Articulación pulgar
+        x4, y4 = self.obtener_coordenadas_punto(frame, hand_landmarks, 4)    # Punta pulgar
+        _, y17 = self.obtener_coordenadas_punto(frame, hand_landmarks, 17)   # Nudillo meñique
+
+        # 1. El vector del pulgar (base -> punta) debe apuntar claramente hacia abajo
+        dx_pulgar = x4 - x2
+        dy_pulgar = y4 - y2
+        pulgar_abajo = (
+            dy_pulgar > 0.35 * escala
+            and dy_pulgar > abs(dx_pulgar) * 1.1
+            and y4 > y3
+            and y4 > y17
+        )
+        if not pulgar_abajo:
+            return False
+
+        # 2. Al menos 3 de los 4 dedos principales deben estar plegados hacia la muñeca
+        pares_dedos = [(8, 6), (12, 10), (16, 14), (20, 18)]
+        dedos_recogidos = 0
+        for tip_id, pip_id in pares_dedos:
+            xt, yt = self.obtener_coordenadas_punto(frame, hand_landmarks, tip_id)
+            xp, yp = self.obtener_coordenadas_punto(frame, hand_landmarks, pip_id)
+
+            dist_punta = math.hypot(xt - x0, yt - y0)
+            dist_media = math.hypot(xp - x0, yp - y0)
+            if dist_punta < dist_media + (0.12 * escala):
+                dedos_recogidos += 1
+
+        return dedos_recogidos >= 3
