@@ -1,9 +1,11 @@
 import cv2
 import mediapipe as mp
 import math
+import numpy as np
+
 
 class HandTracker:
-    def __init__(self, max_hands=2, detection_con=0.7, track_con=0.5):
+    def __init__(self, max_hands=2, detection_con=0.8, track_con=0.5):
         self.mp_hands = mp.solutions.hands
         self.hands = self.mp_hands.Hands(
             static_image_mode=False,
@@ -21,7 +23,7 @@ class HandTracker:
         return self.results
 
     def dibujar_puntos(self, frame):
-        """Dibuja el esqueleto de las manos sobre el frame devuelto."""
+        """Dibuja el esqueleto de las manos sobre el frame."""
         if self.results and self.results.multi_hand_landmarks:
             for hand_landmarks in self.results.multi_hand_landmarks:
                 self.mp_draw.draw_landmarks(
@@ -36,74 +38,71 @@ class HandTracker:
         return int(lm.x * w), int(lm.y * h)
 
     def obtener_etiqueta_mano(self, index):
-        """
-        Retorna 'Right' o 'Left' según la clasificación de MediaPipe para el índice de mano dado.
-        """
+        """Retorna 'Right' o 'Left' según la clasificación de MediaPipe."""
         if self.results and self.results.multi_handedness:
             if index < len(self.results.multi_handedness):
                 return self.results.multi_handedness[index].classification[0].label
         return None
-    
+
     def detectar_pellizco(self, frame, hand_landmarks, umbral_pixeles=30):
-        """
-        Calcula la distancia entre el pulgar (4) y el índice (8).
-        Retorna True si hay pellizco y las coordenadas medias entre los dedos.
-        """
+        """Calcula la distancia entre el pulgar (4) y el índice (8)."""
         x1, y1 = self.obtener_coordenadas_punto(frame, hand_landmarks, 4)
         x2, y2 = self.obtener_coordenadas_punto(frame, hand_landmarks, 8)
-        
+
         distancia = math.hypot(x2 - x1, y2 - y1)
         cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-        
+
         es_pellizco = distancia < umbral_pixeles
         return es_pellizco, (cx, cy)
 
-    # --- Añadir dentro de la clase HandTracker en vision/hand_tracker.py ---
-
-    def es_palma_abierta(self, hand_landmarks):
+    def calcular_normal_palma(self, hand_landmarks):
         """
-        Verifica si los 4 dedos principales (índice, medio, anular, meñique) están extendidos.
+        Calcula el vector normal unitario de la palma mediante el producto vectorial:
+        v1 = base_indice (5) - muneca (0)
+        v2 = base_menique (17) - muneca (0)
+        normal = v1 x v2
+        """
+        p0 = hand_landmarks.landmark[0]
+        p5 = hand_landmarks.landmark[5]
+        p17 = hand_landmarks.landmark[17]
+
+        v1 = np.array([p5.x - p0.x, p5.y - p0.y, p5.z - p0.z], dtype=np.float32)
+        v2 = np.array([p17.x - p0.x, p17.y - p0.y, p17.z - p0.z], dtype=np.float32)
+
+        normal = np.cross(v1, v2)
+        norma = np.linalg.norm(normal)
+        if norma < 1e-6:
+            return np.array([0.0, 0.0, 0.0], dtype=np.float32)
+
+        return normal / norma
+
+    def es_palma_abierta(self, hand_landmarks, etiqueta_mano, umbral_normal=0.90):
+        """
+        Verifica que:
+        1. Los 4 dedos principales estén extendidos.
+        2. La normal de la palma (producto vectorial) apunte hacia la cámara
+           superando `umbral_normal` (evita aperturas accidentales de lado o de dorso).
         """
         puntas = [8, 12, 16, 20]
         articulaciones = [6, 10, 14, 18]
-        
+
         dedos_extendidos = 0
         for tip, pip in zip(puntas, articulaciones):
-            # En coordenadas Y normalizadas de MediaPipe, menor valor significa más arriba en pantalla
             if hand_landmarks.landmark[tip].y < hand_landmarks.landmark[pip].y:
                 dedos_extendidos += 1
-                
-        return dedos_extendidos >= 4
 
-# --- BLOQUE DE PRUEBA RÁPIDA ---
-if __name__ == "__main__":
-    cap = cv2.VideoCapture(0)
-    tracker = HandTracker()
+        if dedos_extendidos < 4:
+            return False
 
-    print("Presiona 'q' para salir de la prueba.")
+        normal = self.calcular_normal_palma(hand_landmarks)
+        nz = float(normal[2])
 
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
+        # En imagen espejada:
+        # - Palma derecha mirando a cámara => nz > +umbral_normal
+        # - Palma izquierda mirando a cámara => nz < -umbral_normal
+        if etiqueta_mano == "Right":
+            return nz > umbral_normal
+        elif etiqueta_mano == "Left":
+            return nz < -umbral_normal
 
-        # Espejar la imagen para que el movimiento sea intuitivo
-        frame = cv2.flip(frame, 1)
-        
-        tracker.procesar_frame(frame)
-        
-        if tracker.results and tracker.results.multi_hand_landmarks:
-            for hand_lms in tracker.results.multi_hand_landmarks:
-                tracker.dibujar_puntos(frame)
-                
-                # Probar detección de pellizco en vivo
-                pellizco, centro = tracker.detectar_pellizco(frame, hand_lms)
-                if pellizco:
-                    cv2.circle(frame, centro, 10, (0, 255, 0), cv2.FILLED)
-
-        cv2.imshow("Prueba HandTracker", frame)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
-
-    cap.release()
-    cv2.destroyAllWindows()
+        return abs(nz) > umbral_normal

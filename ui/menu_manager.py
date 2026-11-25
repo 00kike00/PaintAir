@@ -1,117 +1,250 @@
+import time
 import cv2
-from core.app_state import AppMode
+
 
 class MenuManager:
-    def __init__(self):
-        # Definición de los 4 cuadrantes fijos
-        self.opciones = [
-            {"id": "azul", "label": "Pincel (Azul)", "modo": AppMode.DRAWING, "color_bgr": (255, 0, 0), "quad": 0},
-            {"id": "rojo", "label": "Pincel (Rojo)", "modo": AppMode.DRAWING, "color_bgr": (0, 0, 255), "quad": 1},
-            {"id": "goma", "label": "Goma Borrar", "modo": AppMode.ERASING, "color_bgr": None, "quad": 2},
-            {"id": "seleccion", "label": "Seleccionar Área", "modo": AppMode.SELECTING, "color_bgr": None, "quad": 3},
+    def __init__(self, frames_confirmacion=20):
+        self.frames_confirmacion = frames_confirmacion
+        self.contador_frames = 0
+        self.zona_actual_key = None
+
+        self.vista_actual = "PRINCIPAL"  # "PRINCIPAL", "COLOR", "GROSOR"
+        self.tiempo_bloqueo_interno = 0.0
+
+        # 5 opciones principales
+        self.opciones_principales = [
+            {"id": "dibujar", "label": "DIBUJAR", "color": (60, 160, 60)},
+            {"id": "borrar", "label": "BORRAR", "color": (90, 90, 90)},
+            {"id": "area", "label": "ESCOGER AREA", "color": (200, 130, 20)},
+            {"id": "sub_color", "label": "CAMBIAR COLOR", "color": (180, 60, 140)},
+            {"id": "sub_grosor", "label": "CAMBIAR GROSOR", "color": (40, 120, 180)},
         ]
-        self.cooldown_seleccion = 0
 
-    def obtener_cuadrante(self, x, y, width, height):
-        """
-        Retorna el índice del cuadrante (0 a 3) según las coordenadas (x, y):
-        0: Top-Left  |  1: Top-Right
-        2: Bot-Left  |  3: Bot-Right
-        """
-        es_derecha = x >= (width // 2)
-        es_abajo = y >= (height // 2)
+        # Submenú de grosores (4 zonas grandes)
+        self.opciones_grosor = [
+            {"label": "FINO (5 px)", "valor": 5},
+            {"label": "MEDIO (12 px)", "valor": 12},
+            {"label": "GRUESO (25 px)", "valor": 25},
+            {"label": "EXTRA (40 px)", "valor": 40},
+        ]
 
-        if not es_derecha and not es_abajo:
-            return 0  # Top-Left
-        elif es_derecha and not es_abajo:
-            return 1  # Top-Right
-        elif not es_derecha and es_abajo:
-            return 2  # Bottom-Left
-        else:
-            return 3  # Bottom-Right
+    def resetear_progreso(self):
+        self.contador_frames = 0
+        self.zona_actual_key = None
 
-    def dibujar_menu(self, frame, pos_cursor=None):
-        """
-        Dibuja los 4 cuadrantes estáticos en pantalla con capas semi-transparentes.
-        Si se pasa pos_cursor, ilumina el cuadrante en el que está la mano dominante.
-        """
+    def resetear_a_principal(self):
+        self.vista_actual = "PRINCIPAL"
+        self.resetear_progreso()
+        self.tiempo_bloqueo_interno = time.time() + 0.35
+
+    def _calcular_zonas(self, width, height, estado):
+        """Genera la lista de rectángulos (x1, y1, x2, y2, datos_opcion) según la vista activa."""
+        zonas = []
+        top_offset = 45
+        h_util = height - top_offset
+
+        if self.vista_actual == "PRINCIPAL":
+            mid_y = top_offset + (h_util // 2)
+            w3 = width // 3
+            w2 = width // 2
+
+            rects = [
+                (0, top_offset, w3, mid_y),
+                (w3, top_offset, w3 * 2, mid_y),
+                (w3 * 2, top_offset, width, mid_y),
+                (0, mid_y, w2, height),
+                (w2, mid_y, width, height),
+            ]
+            for rect, opt in zip(rects, self.opciones_principales):
+                zonas.append((*rect, opt))
+
+        elif self.vista_actual == "COLOR":
+            nombres = list(estado.COLORES.keys())
+            cols, rows = 4, 2
+            cw = width // cols
+            ch = h_util // rows
+            for idx, nombre in enumerate(nombres):
+                r = idx // cols
+                c = idx % cols
+                x1 = c * cw
+                y1 = top_offset + r * ch
+                x2 = width if c == cols - 1 else (c + 1) * cw
+                y2 = height if r == rows - 1 else top_offset + (r + 1) * ch
+                bgr = estado.COLORES[nombre]
+                opt = {"id": "set_color", "label": nombre, "color": bgr}
+                zonas.append((x1, y1, x2, y2, opt))
+
+        elif self.vista_actual == "GROSOR":
+            cols, rows = 2, 2
+            cw = width // cols
+            ch = h_util // rows
+            for idx, item in enumerate(self.opciones_grosor):
+                r = idx // cols
+                c = idx % cols
+                x1 = c * cw
+                y1 = top_offset + r * ch
+                x2 = width if c == cols - 1 else (c + 1) * cw
+                y2 = height if r == rows - 1 else top_offset + (r + 1) * ch
+                opt = {
+                    "id": "set_grosor",
+                    "label": item["label"],
+                    "valor": item["valor"],
+                    "color": (60, 100, 140),
+                }
+                zonas.append((x1, y1, x2, y2, opt))
+
+        return zonas
+
+    def dibujar_menu(self, frame, pos_cursor=None, estado=None):
+        """Dibuja la interfaz de zonas fijas, la barra de progreso por cuadrante y la cuenta atrás."""
         h, w, _ = frame.shape
-        half_w, half_h = w // 2, h // 2
+        zonas = self._calcular_zonas(w, h, estado)
 
-        cuadrante_activo = None
-        if pos_cursor:
-            cuadrante_activo = self.obtener_cuadrante(pos_cursor[0], pos_cursor[1], w, h)
+        for idx, (x1, y1, x2, y2, opt) in enumerate(zonas):
+            es_hover = False
+            if pos_cursor is not None:
+                cx, cy = pos_cursor
+                es_hover = (x1 <= cx <= x2) and (y1 <= cy <= y2)
 
-        overlay = frame.copy()
+            esta_cargando = (self.zona_actual_key == (self.vista_actual, idx)) and (self.contador_frames > 0)
 
-        # Definir los límites de los 4 cuadrantes
-        limites = [
-            (0, 0, half_w, half_h),           # Q0: Arriba-Izquierda
-            (half_w, 0, w, half_h),           # Q1: Arriba-Derecha
-            (0, half_h, half_w, h),           # Q2: Abajo-Izquierda
-            (half_w, half_h, w, h)            # Q3: Abajo-Derecha
-        ]
-
-        colores_cuadrantes = [
-            (255, 0, 0),    # Azul
-            (0, 0, 255),    # Rojo
-            (100, 100, 100),# Gris (Goma)
-            (255, 165, 0)   # Naranja (Selección)
-        ]
-
-        for opt in self.opciones:
-            q = opt["quad"]
-            x1, y1, x2, y2 = limites[q]
-            es_hover = (q == cuadrante_activo)
-
-            # Transparencia: más opaca si el cursor está sobre la zona
-            alpha = 0.45 if es_hover else 0.20
-            cv2.rectangle(overlay, (x1, y1), (x2, y2), colores_cuadrantes[q], -1)
-
-            # Fusionar capa semi-transparente
-            cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
             overlay = frame.copy()
+            alpha = 0.55 if es_hover else 0.28
+            cv2.rectangle(overlay, (x1, y1), (x2, y2), opt["color"], -1)
+            cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
 
-            # Marco divisorio del cuadrante
-            grosor_borde = 4 if es_hover else 1
-            color_borde = (255, 255, 255) if es_hover else (150, 150, 150)
+            # Borde de zona
+            grosor_borde = 4 if es_hover else 2
+            color_borde = (0, 255, 0) if esta_cargando else ((0, 255, 255) if es_hover else (220, 220, 220))
             cv2.rectangle(frame, (x1, y1), (x2, y2), color_borde, grosor_borde)
 
-            # Texto centrado dentro del cuadrante
-            centro_x = x1 + (half_w // 2) - 80
-            centro_y = y1 + (half_h // 2)
-            cv2.putText(frame, opt["label"], (centro_x, centro_y),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+            # Barra de progreso en la parte inferior del cuadrante mientras se sostiene el gesto
+            if esta_cargando:
+                progreso = min(1.0, self.contador_frames / self.frames_confirmacion)
+                ancho_barra = int((x2 - x1) * progreso)
+                cv2.rectangle(frame, (x1, y2 - 14), (x1 + ancho_barra, y2), (0, 255, 0), -1)
 
-        # Líneas de división principal en cruz
-        cv2.line(frame, (half_w, 0), (half_w, h), (255, 255, 255), 2)
-        cv2.line(frame, (0, half_h), (w, half_h), (255, 255, 255), 2)
+            # Muestra visual de grosor en el submenú correspondiente
+            cx_zona = (x1 + x2) // 2
+            cy_zona = (y1 + y2) // 2
+            if self.vista_actual == "GROSOR":
+                cv2.circle(frame, (cx_zona, cy_zona - 22), opt["valor"] // 2, (255, 255, 255), -1)
+                cy_texto = cy_zona + 25
+            else:
+                cy_texto = cy_zona
 
-        if self.cooldown_seleccion > 0:
-            self.cooldown_seleccion -= 1
+            # Centrar etiqueta
+            (tw, th), _ = cv2.getTextSize(opt["label"], cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+            tx = cx_zona - (tw // 2)
+            ty = cy_texto + (th // 2)
+
+            cv2.putText(frame, opt["label"], (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(frame, opt["label"], (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+
+        # Anillo de carga alrededor del cursor
+        if pos_cursor is not None and self.contador_frames > 0:
+            angulo = int(min(1.0, self.contador_frames / self.frames_confirmacion) * 360)
+            cv2.ellipse(frame, pos_cursor, (20, 20), -90, 0, angulo, (0, 255, 0), 4)
+
+        # Barra superior de cuenta regresiva (10s)
+        if estado is not None:
+            restante = estado.tiempo_restante_menu()
+            ratio = restante / estado.duracion_max_menu
+            cv2.rectangle(frame, (0, 0), (w, 45), (25, 25, 25), -1)
+            cv2.rectangle(frame, (0, 38), (int(w * ratio), 45), (0, 255, 255), -1)
+
+            if restante <= 0.0 and self.esta_seleccionando():
+                titulo = f"MENU ({self.vista_actual}) - Esperando confirmacion (suelta para cerrar)"
+            else:
+                titulo = f"MENU ({self.vista_actual}) - {restante:.1f}s | Manten pellizco en una zona"
+
+            cv2.putText(frame, titulo, (15, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
 
         return frame
 
-    def verificar_seleccion(self, punto_cursor, width, height, estado):
+    def verificar_seleccion(self, punto_cursor, pellizco_activo, width, height, estado):
         """
-        Selecciona la herramienta según el cuadrante en el que se realice el pellizco.
+        Acumula frames mientras el usuario mantiene el pellizco dentro del mismo cuadrante.
+        Confirma la acción al alcanzar `self.frames_confirmacion`.
         """
-        if self.cooldown_seleccion > 0 or not punto_cursor:
+        if not pellizco_activo or punto_cursor is None or time.time() < self.tiempo_bloqueo_interno:
+            self.resetear_progreso()
             return False
 
-        q_idx = self.obtener_cuadrante(punto_cursor[0], punto_cursor[1], width, height)
-        opt = next(item for item in self.opciones if item["quad"] == q_idx)
+        cx, cy = punto_cursor
+        zonas = self._calcular_zonas(width, height, estado)
 
-        # Aplicar la configuración al estado global
-        if opt["modo"] == AppMode.DRAWING:
-            if opt["color_bgr"]:
-                estado.color_actual = opt["color_bgr"]
+        zona_encontrada = None
+        for idx, (x1, y1, x2, y2, opt) in enumerate(zonas):
+            if x1 <= cx <= x2 and y1 <= cy <= y2:
+                zona_encontrada = (idx, opt)
+                break
+
+        if zona_encontrada is None:
+            self.resetear_progreso()
+            return False
+
+        idx, opt = zona_encontrada
+        clave_zona = (self.vista_actual, idx)
+
+        if clave_zona == self.zona_actual_key:
+            self.contador_frames += 1
+        else:
+            self.zona_actual_key = clave_zona
+            self.contador_frames = 1
+
+        # Aún no alcanza el tiempo mínimo de permanencia
+        if self.contador_frames < self.frames_confirmacion:
+            return False
+
+        # Confirmado: reseteamos el contador y ejecutamos la opción
+        self.resetear_progreso()
+        opt_id = opt["id"]
+
+        if opt_id == "dibujar":
             estado.activar_modo_dibujo()
-        elif opt["modo"] == AppMode.ERASING:
-            estado.activar_modo_borrado()
-        elif opt["modo"] == AppMode.SELECTING:
-            estado.activar_modo_seleccion()
+            estado.cerrar_menu(activar_refractario=True)
+            print("[MENU] Modo: DIBUJAR")
+            return True
 
-        self.cooldown_seleccion = 20  # Cooldown para evitar múltiples selecciones
-        print(f"[MENU] Zona {q_idx} seleccionada: {opt['label']}")
-        return True
+        elif opt_id == "borrar":
+            estado.activar_modo_borrado()
+            estado.cerrar_menu(activar_refractario=True)
+            print("[MENU] Modo: BORRAR")
+            return True
+
+        elif opt_id == "area":
+            estado.activar_modo_seleccion()
+            estado.cerrar_menu(activar_refractario=True)
+            print("[MENU] Modo: ESCOGER AREA")
+            return True
+
+        elif opt_id == "sub_color":
+            self.vista_actual = "COLOR"
+            self.tiempo_bloqueo_interno = time.time() + 0.35
+            estado.reiniciar_timer_menu()
+            return False
+
+        elif opt_id == "sub_grosor":
+            self.vista_actual = "GROSOR"
+            self.tiempo_bloqueo_interno = time.time() + 0.35
+            estado.reiniciar_timer_menu()
+            return False
+
+        elif opt_id == "set_color":
+            estado.seleccionar_color(opt["label"])
+            estado.cerrar_menu(activar_refractario=True)
+            print(f"[MENU] Color elegido: {opt['label']}")
+            return True
+
+        elif opt_id == "set_grosor":
+            estado.establecer_grosor(opt["valor"])
+            estado.cerrar_menu(activar_refractario=True)
+            print(f"[MENU] Grosor elegido: {opt['valor']} px")
+            return True
+
+        return False
+
+    def esta_seleccionando(self):
+        """Retorna True si el usuario está manteniendo el gesto dentro de una zona."""
+        return self.contador_frames > 0
