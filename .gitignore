@@ -1,22 +1,17 @@
-Entornos virtuales
-
+# Entornos virtuales y caché de Python
 venv/
-env/
 .venv/
-.env/
-
-Archivos compilados de Python
-
-pycache/
+env/
+__pycache__/
 *.py[cod]
 *$py.class
 
-Configuraciones de editores (VS Code, PyCharm, etc.)
+# Salidas generadas por la aplicación y archivos temporales
+exportaciones/
+codigo_completo.txt
 
+# IDEs y sistema operativo
 .vscode/
 .idea/
-
-Archivos del sistema operativo
-
 .DS_Store
 Thumbs.db

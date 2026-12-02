@@ -1,5 +1,5 @@
 import cv2
-from core.app_state import AppMode
+
 
 class CalibrationManager:
     def __init__(self, frames_confirmacion=45):
@@ -7,36 +7,39 @@ class CalibrationManager:
         self.contador_frames = 0
         self.mano_detectada_temporal = None
 
-    def procesar(self, frame, tracker, estado):
+    def procesar(self, frame, tracker, estado, head_tracker=None, frame_rgb=None):
         """
-        Muestra la interfaz de calibración y detecta la mano dominante.
-        Transiciona el estado a AppMode.DRAWING cuando se confirma la mano.
+        Muestra la interfaz de calibración, detecta la mano dominante
+        y calibra el centro neutro de la mirada simultáneamente.
         """
         h, w, _ = frame.shape
 
-        # Overlay semi-transparente oscuro
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (0, 0), (w, h), (20, 20, 20), -1)
-        cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
+        if head_tracker is not None:
+            head_tracker.acumular_calibracion(frame, frame_rgb=frame_rgb)
+
+        # Oscurecer fondo en una sola pasada sin duplicar el frame en memoria
+        cv2.convertScaleAbs(frame, dst=frame, alpha=0.25, beta=15)
 
         # Recuadro central para instrucciones
-        box_w, box_h = 550, 250
+        box_w, box_h = 580, 260
         x1, y1 = (w - box_w) // 2, (h - box_h) // 2
         cv2.rectangle(frame, (x1, y1), (x1 + box_w, y1 + box_h), (50, 50, 50), -1)
         cv2.rectangle(frame, (x1, y1), (x1 + box_w, y1 + box_h), (0, 255, 255), 2)
 
-        # Texto de instrucciones
-        cv2.putText(frame, "CALIBRACION DE MANO DOMINANTE", (x1 + 40, y1 + 40),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-        cv2.putText(frame, "Levanta SOLO tu mano dominante frente a la camara", (x1 + 30, y1 + 80),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.putText(frame, "CALIBRACION INICIAL", (x1 + 165, y1 + 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2)
+        cv2.putText(frame, "Mira al centro y levanta SOLO tu mano dominante", (x1 + 45, y1 + 80),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
 
-        # Si hay detección de manos
         if tracker.results and tracker.results.multi_hand_landmarks:
-            # Pedimos que levante solo 1 mano para calibrar
             if len(tracker.results.multi_hand_landmarks) == 1:
-                etiqueta = tracker.obtener_etiqueta_mano(0)
+                if tracker.obtener_confianza_mano(0) < 0.82:
+                    self.contador_frames = max(0, self.contador_frames - 1)
+                    cv2.putText(frame, "Muestra la palma abierta hacia la camara...", (x1 + 75, y1 + 145),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 1)
+                    return frame
 
+                etiqueta = tracker.obtener_etiqueta_mano(0)
                 mano_real = "Izquierda" if etiqueta == "Left" else "Derecha"
 
                 if self.mano_detectada_temporal == mano_real:
@@ -45,26 +48,26 @@ class CalibrationManager:
                     self.mano_detectada_temporal = mano_real
                     self.contador_frames = 0
 
-                # Barra de progreso visual
                 progreso = int((self.contador_frames / self.frames_confirmacion) * (box_w - 60))
-                cv2.rectangle(frame, (x1 + 30, y1 + 180), (x1 + 30 + progreso, y1 + 200), (0, 255, 0), -1)
-                cv2.rectangle(frame, (x1 + 30, y1 + 180), (x1 + box_w - 30, y1 + 200), (255, 255, 255), 2)
+                cv2.rectangle(frame, (x1 + 30, y1 + 185), (x1 + 30 + progreso, y1 + 205), (0, 255, 0), -1)
+                cv2.rectangle(frame, (x1 + 30, y1 + 185), (x1 + box_w - 30, y1 + 205), (255, 255, 255), 2)
 
                 cv2.putText(frame, f"Mano detectada: {mano_real} ({int((self.contador_frames/self.frames_confirmacion)*100)}%)",
-                            (x1 + 30, y1 + 140), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                            (x1 + 30, y1 + 145), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-                # Confirmación completada
                 if self.contador_frames >= self.frames_confirmacion:
                     estado.mano_dominante = 'Right' if mano_real == "Derecha" else 'Left'
+                    if head_tracker is not None:
+                        head_tracker.finalizar_calibracion()
                     estado.activar_modo_dibujo()
                     print(f"[CALIBRACION EXITOSA] Mano dominante fijada en: {estado.mano_dominante}")
             else:
                 self.contador_frames = 0
-                cv2.putText(frame, "Por favor, muestra SOLO UNA mano en pantalla", (x1 + 60, y1 + 140),
+                cv2.putText(frame, "Por favor, muestra SOLO UNA mano en pantalla", (x1 + 60, y1 + 145),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
         else:
             self.contador_frames = 0
-            cv2.putText(frame, "Buscando mano...", (x1 + 190, y1 + 140),
+            cv2.putText(frame, "Buscando mano...", (x1 + 195, y1 + 145),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
 
         return frame

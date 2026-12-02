@@ -1,0 +1,13 @@
+services:
+  paintair:
+    build: .
+    container_name: paintair-app
+    devices:
+      - "/dev/video0:/dev/video0"
+    environment:
+      - DISPLAY=${DISPLAY}
+    volumes:
+      - "/tmp/.X11-unix:/tmp/.X11-unix:rw"
+      - "./exportaciones:/app/exportaciones"
+    stdin_open: true
+    tty: true

@@ -1,5 +1,6 @@
 import time
 import cv2
+import numpy as np
 
 
 class MenuManager:
@@ -10,17 +11,20 @@ class MenuManager:
 
         self.vista_actual = "PRINCIPAL"  # "PRINCIPAL", "COLOR", "GROSOR"
         self.tiempo_bloqueo_interno = 0.0
+        self.esperar_soltar_pellizco = False
 
-        # 5 opciones principales
+        # Buffer reutilizable para evitar copias completas de frame en cada botón
+        self._overlay_buf = None
+
+        # 4 cuadrantes exteriores + 1 zona central (índice 4)
         self.opciones_principales = [
-            {"id": "dibujar", "label": "DIBUJAR", "color": (60, 160, 60)},
-            {"id": "borrar", "label": "BORRAR", "color": (90, 90, 90)},
-            {"id": "area", "label": "ESCOGER AREA", "color": (200, 130, 20)},
-            {"id": "sub_color", "label": "CAMBIAR COLOR", "color": (180, 60, 140)},
-            {"id": "sub_grosor", "label": "CAMBIAR GROSOR", "color": (40, 120, 180)},
+            {"id": "sub_color", "label": "CAMBIAR COLOR", "color": (180, 60, 140)},   # Q0: Arriba-Izquierda
+            {"id": "sub_grosor", "label": "CAMBIAR GROSOR", "color": (40, 120, 180)}, # Q1: Arriba-Derecha
+            {"id": "borrar", "label": "BORRAR", "color": (90, 90, 90)},               # Q2: Abajo-Izquierda
+            {"id": "area", "label": "ESCOGER AREA", "color": (200, 130, 20)},         # Q3: Abajo-Derecha
+            {"id": "dibujar", "label": "DIBUJAR", "color": (60, 160, 60)},            # Centro
         ]
 
-        # Submenú de grosores (4 zonas grandes)
         self.opciones_grosor = [
             {"label": "FINO (5 px)", "valor": 5},
             {"label": "MEDIO (12 px)", "valor": 12},
@@ -35,28 +39,39 @@ class MenuManager:
     def resetear_a_principal(self):
         self.vista_actual = "PRINCIPAL"
         self.resetear_progreso()
-        self.tiempo_bloqueo_interno = time.time() + 0.35
+        self.esperar_soltar_pellizco = True
+        self.tiempo_bloqueo_interno = time.time() + 0.25
+
+    def esta_seleccionando(self):
+        return self.contador_frames > 0
 
     def _calcular_zonas(self, width, height, estado):
-        """Genera la lista de rectángulos (x1, y1, x2, y2, datos_opcion) según la vista activa."""
+        """
+        Devuelve lista de tuplas: (x1, y1, x2, y2, label_x, label_y, datos_opcion, es_centro)
+        """
         zonas = []
-        top_offset = 45
+        top_offset = 72  # 28px barra fija de comandos + 44px cabecera del menú
         h_util = height - top_offset
 
         if self.vista_actual == "PRINCIPAL":
-            mid_y = top_offset + (h_util // 2)
-            w3 = width // 3
-            w2 = width // 2
+            cx = width // 2
+            cy = top_offset + (h_util // 2)
 
-            rects = [
-                (0, top_offset, w3, mid_y),
-                (w3, top_offset, w3 * 2, mid_y),
-                (w3 * 2, top_offset, width, mid_y),
-                (0, mid_y, w2, height),
-                (w2, mid_y, width, height),
+            cw = int(width * 0.40)
+            ch = int(h_util * 0.42)
+            cx1, cy1 = cx - (cw // 2), cy - (ch // 2)
+            cx2, cy2 = cx + (cw // 2), cy + (ch // 2)
+
+            definiciones = [
+                (0, top_offset, cx, cy, (0 + cx1) // 2, (top_offset + cy1) // 2, False),         # Q0: Arriba-Izq
+                (cx, top_offset, width, cy, (cx2 + width) // 2, (top_offset + cy1) // 2, False), # Q1: Arriba-Der
+                (0, cy, cx, height, (0 + cx1) // 2, (cy2 + height) // 2, False),                 # Q2: Abajo-Izq
+                (cx, cy, width, height, (cx2 + width) // 2, (cy2 + height) // 2, False),         # Q3: Abajo-Der
+                (cx1, cy1, cx2, cy2, cx, cy, True),                                              # Centro: Dibujar
             ]
-            for rect, opt in zip(rects, self.opciones_principales):
-                zonas.append((*rect, opt))
+
+            for (x1, y1, x2, y2, lx, ly, es_centro), opt in zip(definiciones, self.opciones_principales):
+                zonas.append((x1, y1, x2, y2, lx, ly, opt, es_centro))
 
         elif self.vista_actual == "COLOR":
             nombres = list(estado.COLORES.keys())
@@ -70,9 +85,8 @@ class MenuManager:
                 y1 = top_offset + r * ch
                 x2 = width if c == cols - 1 else (c + 1) * cw
                 y2 = height if r == rows - 1 else top_offset + (r + 1) * ch
-                bgr = estado.COLORES[nombre]
-                opt = {"id": "set_color", "label": nombre, "color": bgr}
-                zonas.append((x1, y1, x2, y2, opt))
+                opt = {"id": "set_color", "label": nombre, "color": estado.COLORES[nombre]}
+                zonas.append((x1, y1, x2, y2, (x1 + x2) // 2, (y1 + y2) // 2, opt, False))
 
         elif self.vista_actual == "GROSOR":
             cols, rows = 2, 2
@@ -91,100 +105,117 @@ class MenuManager:
                     "valor": item["valor"],
                     "color": (60, 100, 140),
                 }
-                zonas.append((x1, y1, x2, y2, opt))
+                zonas.append((x1, y1, x2, y2, (x1 + x2) // 2, (y1 + y2) // 2, opt, False))
 
         return zonas
 
-    def dibujar_menu(self, frame, pos_cursor=None, estado=None):
-        """Dibuja la interfaz de zonas fijas, la barra de progreso por cuadrante y la cuenta atrás."""
+    def _detectar_zona_activa(self, pos_cursor, zonas):
+        """
+        Devuelve el índice de la zona bajo `pos_cursor`.
+        Evalúa primero las zonas centrales superpuestas para que tengan prioridad sobre las esquinas.
+        """
+        if pos_cursor is None:
+            return None
+        cx, cy = pos_cursor
+
+        for idx, (x1, y1, x2, y2, _, _, _, es_centro) in enumerate(zonas):
+            if es_centro and (x1 <= cx <= x2) and (y1 <= cy <= y2):
+                return idx
+
+        for idx, (x1, y1, x2, y2, _, _, _, es_centro) in enumerate(zonas):
+            if not es_centro and (x1 <= cx <= x2) and (y1 <= cy <= y2):
+                return idx
+
+        return None
+
+    def dibujar_menu(self, frame, pos_cursor=None, estado=None, usando_fallback_mano=False):
+        """Dibuja los cuadrantes, la opción central superpuesta y el progreso de selección."""
         h, w, _ = frame.shape
+        if self._overlay_buf is None or self._overlay_buf.shape != frame.shape:
+            self._overlay_buf = np.empty_like(frame)
+
         zonas = self._calcular_zonas(w, h, estado)
+        idx_hover = self._detectar_zona_activa(pos_cursor, zonas)
 
-        for idx, (x1, y1, x2, y2, opt) in enumerate(zonas):
-            es_hover = False
-            if pos_cursor is not None:
-                cx, cy = pos_cursor
-                es_hover = (x1 <= cx <= x2) and (y1 <= cy <= y2)
-
+        for idx, (x1, y1, x2, y2, lx, ly, opt, es_centro) in enumerate(zonas):
+            es_hover = (idx == idx_hover)
             esta_cargando = (self.zona_actual_key == (self.vista_actual, idx)) and (self.contador_frames > 0)
 
-            overlay = frame.copy()
-            alpha = 0.55 if es_hover else 0.28
-            cv2.rectangle(overlay, (x1, y1), (x2, y2), opt["color"], -1)
-            cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
+            if es_centro:
+                alpha = 0.78 if es_hover else 0.58
+            else:
+                alpha = 0.55 if es_hover else 0.26
 
-            # Borde de zona
-            grosor_borde = 4 if es_hover else 2
-            color_borde = (0, 255, 0) if esta_cargando else ((0, 255, 255) if es_hover else (220, 220, 220))
+            sub_overlay = self._overlay_buf[y1:y2, x1:x2]
+            sub_overlay[:] = opt["color"]
+            roi = frame[y1:y2, x1:x2]
+            cv2.addWeighted(sub_overlay, alpha, roi, 1.0 - alpha, 0.0, dst=roi)
+
+            grosor_borde = 4 if (es_hover or es_centro) else 2
+            color_borde = (0, 255, 0) if esta_cargando else ((0, 255, 255) if es_hover else (230, 230, 230))
             cv2.rectangle(frame, (x1, y1), (x2, y2), color_borde, grosor_borde)
 
-            # Barra de progreso en la parte inferior del cuadrante mientras se sostiene el gesto
             if esta_cargando:
                 progreso = min(1.0, self.contador_frames / self.frames_confirmacion)
                 ancho_barra = int((x2 - x1) * progreso)
                 cv2.rectangle(frame, (x1, y2 - 14), (x1 + ancho_barra, y2), (0, 255, 0), -1)
 
-            # Muestra visual de grosor en el submenú correspondiente
-            cx_zona = (x1 + x2) // 2
-            cy_zona = (y1 + y2) // 2
             if self.vista_actual == "GROSOR":
-                cv2.circle(frame, (cx_zona, cy_zona - 22), opt["valor"] // 2, (255, 255, 255), -1)
-                cy_texto = cy_zona + 25
+                cv2.circle(frame, (lx, ly - 22), opt["valor"] // 2, (255, 255, 255), -1)
+                cy_texto = ly + 25
             else:
-                cy_texto = cy_zona
+                cy_texto = ly
 
-            # Centrar etiqueta
             (tw, th), _ = cv2.getTextSize(opt["label"], cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
-            tx = cx_zona - (tw // 2)
+            tx = lx - (tw // 2)
             ty = cy_texto + (th // 2)
 
             cv2.putText(frame, opt["label"], (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(frame, opt["label"], (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
 
-        # Anillo de carga alrededor del cursor
         if pos_cursor is not None and self.contador_frames > 0:
             angulo = int(min(1.0, self.contador_frames / self.frames_confirmacion) * 360)
-            cv2.ellipse(frame, pos_cursor, (20, 20), -90, 0, angulo, (0, 255, 0), 4)
+            cv2.ellipse(frame, pos_cursor, (22, 22), -90, 0, angulo, (0, 255, 0), 4)
 
-        # Barra superior de cuenta regresiva (10s)
+        # Cabecera del menú debajo de la barra superior de comandos (y=28..72)
         if estado is not None:
             restante = estado.tiempo_restante_menu()
             ratio = restante / estado.duracion_max_menu
-            cv2.rectangle(frame, (0, 0), (w, 45), (25, 25, 25), -1)
-            cv2.rectangle(frame, (0, 38), (int(w * ratio), 45), (0, 255, 255), -1)
+            cv2.rectangle(frame, (0, 28), (w, 72), (28, 28, 28), -1)
+            color_barra = (0, 165, 255) if usando_fallback_mano else (0, 255, 255)
+            cv2.rectangle(frame, (0, 66), (int(w * ratio), 72), color_barra, -1)
 
             if restante <= 0.0 and self.esta_seleccionando():
-                titulo = f"MENU ({self.vista_actual}) - Esperando confirmacion (suelta para cerrar)"
+                titulo = f"MENU ({self.vista_actual}) | Manteniendo seleccion... (suelta pellizco para cerrar)"
+            elif self.vista_actual in ("COLOR", "GROSOR"):
+                titulo = f"MENU ({self.vista_actual}) - {restante:.1f}s | APUNTA CON TU MANO y PELLIZCA para elegir"
+            elif usando_fallback_mano:
+                titulo = f"MENU ({self.vista_actual}) - {restante:.1f}s | Rostro no detectado: apunta y PELLIZCA con tu mano"
             else:
-                titulo = f"MENU ({self.vista_actual}) - {restante:.1f}s | Manten pellizco en una zona"
+                titulo = f"MENU ({self.vista_actual}) - {restante:.1f}s | GIRA LA CABEZA para apuntar y PELLIZCA para seleccionar"
 
-            cv2.putText(frame, titulo, (15, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.putText(frame, titulo, (15, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2, cv2.LINE_AA)
 
         return frame
 
     def verificar_seleccion(self, punto_cursor, pellizco_activo, width, height, estado):
-        """
-        Acumula frames mientras el usuario mantiene el pellizco dentro del mismo cuadrante.
-        Confirma la acción al alcanzar `self.frames_confirmacion`.
-        """
-        if not pellizco_activo or punto_cursor is None or time.time() < self.tiempo_bloqueo_interno:
+        if not pellizco_activo:
+            self.esperar_soltar_pellizco = False
             self.resetear_progreso()
             return False
 
-        cx, cy = punto_cursor
+        if self.esperar_soltar_pellizco or punto_cursor is None or time.time() < self.tiempo_bloqueo_interno:
+            self.resetear_progreso()
+            return False
+        
         zonas = self._calcular_zonas(width, height, estado)
+        idx = self._detectar_zona_activa(punto_cursor, zonas)
 
-        zona_encontrada = None
-        for idx, (x1, y1, x2, y2, opt) in enumerate(zonas):
-            if x1 <= cx <= x2 and y1 <= cy <= y2:
-                zona_encontrada = (idx, opt)
-                break
-
-        if zona_encontrada is None:
+        if idx is None:
             self.resetear_progreso()
             return False
 
-        idx, opt = zona_encontrada
+        _, _, _, _, _, _, opt, _ = zonas[idx]
         clave_zona = (self.vista_actual, idx)
 
         if clave_zona == self.zona_actual_key:
@@ -193,11 +224,9 @@ class MenuManager:
             self.zona_actual_key = clave_zona
             self.contador_frames = 1
 
-        # Aún no alcanza el tiempo mínimo de permanencia
         if self.contador_frames < self.frames_confirmacion:
             return False
 
-        # Confirmado: reseteamos el contador y ejecutamos la opción
         self.resetear_progreso()
         opt_id = opt["id"]
 
@@ -221,16 +250,18 @@ class MenuManager:
 
         elif opt_id == "sub_color":
             self.vista_actual = "COLOR"
-            self.tiempo_bloqueo_interno = time.time() + 0.35
+            self.esperar_soltar_pellizco = True
+            self.tiempo_bloqueo_interno = time.time() + 0.25
             estado.reiniciar_timer_menu()
             return False
 
         elif opt_id == "sub_grosor":
             self.vista_actual = "GROSOR"
-            self.tiempo_bloqueo_interno = time.time() + 0.35
+            self.esperar_soltar_pellizco = True
+            self.tiempo_bloqueo_interno = time.time() + 0.25
             estado.reiniciar_timer_menu()
             return False
-
+        
         elif opt_id == "set_color":
             estado.seleccionar_color(opt["label"])
             estado.cerrar_menu(activar_refractario=True)
@@ -244,7 +275,3 @@ class MenuManager:
             return True
 
         return False
-
-    def esta_seleccionando(self):
-        """Retorna True si el usuario está manteniendo el gesto dentro de una zona."""
-        return self.contador_frames > 0
