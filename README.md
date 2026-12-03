@@ -36,7 +36,7 @@ Requiere **Python 3.10 o 3.11** (desarrollado y probado en **Python 3.10.11**) y
 
 ```bash
 # 1. Clonar el repositorio
-git clone <URL_DE_TU_REPOSITORIO>
+git clone https://github.com/00kike00/PaintAir
 cd PaintAir
 
 # 2. Crear y activar el entorno virtual
@@ -68,7 +68,8 @@ docker compose up
 ### Fase 1: Calibración Inicial y Guía Rápida
 1. Al arrancar, sitúate frente a la cámara mirando al centro de la pantalla y mantén levantada **únicamente tu mano dominante** con la palma visible hasta que se complete la barra verde (`100 %`).
 2. El sistema detecta automáticamente si eres **diestro o zurdo** y fija tu postura neutra de cabeza como origen de coordenadas.
-3. Tras calibrar, se muestra durante **3 segundos** una tarjeta semitransparente con el resumen personalizado de gestos para tu mano dominante.
+3. Tras calibrar, se muestra durante **varios
+4.  segundos** una tarjeta semitransparente con el resumen personalizado de gestos para tu mano dominante.
 
 ### Fase 2: Gestos y Modos de Interacción
 * **Previsualización del pincel/borrador:** Al mover tu mano dominante en modo dibujo o borrado, una esfera semitransparente muestra en tiempo real la posición exacta y el diámetro del grosor activo antes de tocar el lienzo.
